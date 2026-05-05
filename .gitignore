@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+
+runs/*.jsonl
+runs/*_points.geojson
+runs/*_detections.geojson
+
+*.pt
+*.onnx
+*.engine
+
+.DS_Store

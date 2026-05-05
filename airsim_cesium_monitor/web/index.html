@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <link href="https://unpkg.com/cesium/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; font-family: Arial, sans-serif; }
+    #root { display: grid; grid-template-columns: 68% 32%; width: 100%; height: 100%; }
+    #map { width: 100%; height: 100%; }
+    #side { display: flex; flex-direction: column; border-left: 1px solid #ddd; background: #111; color: #eee; }
+    #status { padding: 10px; border-bottom: 1px solid #333; font-size: 13px; }
+    #controls { padding: 8px 10px; border-bottom: 1px solid #333; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+    #controls button { background: #2a2a2a; color: #eee; border: 1px solid #444; padding: 5px 8px; cursor: pointer; }
+    #frameBox { flex: 1; display: flex; align-items: center; justify-content: center; background: #1a1a1a; }
+    #frameImg { max-width: 100%; max-height: 100%; object-fit: contain; }
+    #detBox { max-height: 40%; overflow: auto; border-top: 1px solid #333; padding: 8px; font-size: 12px; }
+    .row { margin-bottom: 5px; }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <div id="map"></div>
+    <div id="side">
+      <div id="status">
+        <div class="row"><b>Connection:</b> <span id="conn">disconnected</span></div>
+        <div class="row"><b>Lat/Lon:</b> <span id="latlon">-</span></div>
+        <div class="row"><b>Alt:</b> <span id="alt">-</span></div>
+        <div class="row"><b>Yaw:</b> <span id="yaw">-</span></div>
+        <div class="row"><b>Speed:</b> <span id="vel">-</span></div>
+        <div class="row"><b>Detections:</b> <span id="detCount">0</span></div>
+        <div class="row"><b>Model:</b> <span id="modelStatus">checking...</span></div>
+      </div>
+      <div id="controls">
+        <button id="btnOsm">OSM</button>
+        <button id="btnArc">ArcGIS Imagery</button>
+        <button id="btnFollow">Follow: ON</button>
+      </div>
+      <div id="frameBox"><img id="frameImg" /></div>
+      <div id="detBox"><b>Latest detections</b><div id="detList"></div></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cesium@latest/Build/Cesium/Cesium.js"></script>
+  <script>
+    Cesium.Ion.defaultAccessToken = "";
+    const viewer = new Cesium.Viewer("map", {
+      timeline: false,
+      animation: false,
+      sceneModePicker: true,
+      geocoder: true,
+      baseLayerPicker: true,
+      infoBox: false,
+      selectionIndicator: false
+    });
+    const osmProvider = new Cesium.OpenStreetMapImageryProvider({ url: "https://a.tile.openstreetmap.org/" });
+    const arcProvider = new Cesium.UrlTemplateImageryProvider({
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+    });
+    function setImagery(provider) {
+      viewer.imageryLayers.removeAll();
+      viewer.imageryLayers.addImageryProvider(provider);
+    }
+    setImagery(osmProvider);
+
+    const initialPos = Cesium.Cartesian3.fromDegrees(55.35144, 24.46570, 30);
+    // Local GLB model (served by backend route /assets/<file>).
+    // You can override with URL query:
+    //   ?model=models/dji_mini.glb
+    const modelStatusEl = document.getElementById("modelStatus");
+    const modelQuery = new URLSearchParams(window.location.search).get("model");
+    const modelRelPath = (modelQuery && modelQuery.trim().length > 0) ? modelQuery : "models/dji_mini.glb";
+    const droneModelUri = "/assets/" + modelRelPath;
+    const droneEntity = viewer.entities.add({
+      position: initialPos,
+      orientation: Cesium.Transforms.headingPitchRollQuaternion(
+        initialPos,
+        Cesium.HeadingPitchRoll.fromDegrees(0, 0, 0)
+      ),
+      model: {
+        uri: droneModelUri,
+        minimumPixelSize: 42,
+        maximumScale: 60,
+        scale: 0.5,
+        silhouetteColor: Cesium.Color.CYAN.withAlpha(0.7),
+        silhouetteSize: 0.5
+      },
+      label: { text: "Drone", pixelOffset: new Cesium.Cartesian2(0, -28), fillColor: Cesium.Color.YELLOW }
+    });
+    // Tiny point as fallback marker for visibility at far zoom.
+    const dronePointEntity = viewer.entities.add({
+      position: initialPos,
+      point: { pixelSize: 6, color: Cesium.Color.YELLOW, outlineColor: Cesium.Color.BLACK, outlineWidth: 1 }
+    });
+
+    async function checkModelFile(uri) {
+      try {
+        const res = await fetch(uri, { method: "GET", cache: "no-store" });
+        if (!res.ok) {
+          modelStatusEl.textContent = `not found (${res.status}) -> ${uri}`;
+          modelStatusEl.style.color = "#ff6b6b";
+          return;
+        }
+        modelStatusEl.textContent = `loaded path ${uri}`;
+        modelStatusEl.style.color = "#7CFC00";
+      } catch (err) {
+        modelStatusEl.textContent = `load error -> ${uri}`;
+        modelStatusEl.style.color = "#ff6b6b";
+        console.error("Model fetch failed:", err);
+      }
+    }
+    checkModelFile(droneModelUri);
+    // Keep rotors as optional visual aid around the model.
+    const rotorEntities = [0, 1, 2, 3].map(() => viewer.entities.add({
+      position: initialPos,
+      ellipse: {
+        semiMajorAxis: 0.35,
+        semiMinorAxis: 0.35,
+        material: Cesium.Color.CYAN.withAlpha(0.35),
+        outline: true,
+        outlineColor: Cesium.Color.CYAN
+      }
+    }));
+
+    const trailPositions = [];
+    const trailEntity = viewer.entities.add({
+      polyline: { positions: new Cesium.CallbackProperty(() => trailPositions, false), width: 2, material: Cesium.Color.CYAN }
+    });
+    // Camera look line + projected footprint polygon (frustum proxy).
+    const frustumLinePositions = [];
+    const frustumLineEntity = viewer.entities.add({
+      polyline: {
+        positions: new Cesium.CallbackProperty(() => frustumLinePositions, false),
+        width: 2,
+        material: Cesium.Color.ORANGE.withAlpha(0.95)
+      }
+    });
+    const footprintHier = new Cesium.PolygonHierarchy([]);
+    const frustumFootprintEntity = viewer.entities.add({
+      polygon: {
+        hierarchy: new Cesium.CallbackProperty(() => footprintHier, false),
+        material: Cesium.Color.ORANGE.withAlpha(0.22),
+        outline: true,
+        outlineColor: Cesium.Color.ORANGE
+      }
+    });
+
+    const detectionsDs = new Cesium.CustomDataSource("detections");
+    viewer.dataSources.add(detectionsDs);
+    viewer.zoomTo(droneEntity);
+
+    const connEl = document.getElementById("conn");
+    const latlonEl = document.getElementById("latlon");
+    const altEl = document.getElementById("alt");
+    const yawEl = document.getElementById("yaw");
+    const velEl = document.getElementById("vel");
+    const detCountEl = document.getElementById("detCount");
+    const detListEl = document.getElementById("detList");
+    const frameImg = document.getElementById("frameImg");
+    document.getElementById("btnOsm").onclick = () => setImagery(osmProvider);
+    document.getElementById("btnArc").onclick = () => setImagery(arcProvider);
+    let followDrone = true;
+    const btnFollow = document.getElementById("btnFollow");
+    btnFollow.onclick = () => {
+      followDrone = !followDrone;
+      btnFollow.textContent = `Follow: ${followDrone ? "ON" : "OFF"}`;
+    };
+
+    function addDetectionPoints(lat, lon, dets) {
+      detectionsDs.entities.removeAll();
+      const maxShow = Math.min(200, dets.length);
+      for (let i = 0; i < maxShow; i++) {
+        const d = dets[i];
+        const useGeo = Number.isFinite(Number(d.latitude_deg)) && Number.isFinite(Number(d.longitude_deg));
+        const pLat = useGeo ? Number(d.latitude_deg) : (lat + (Math.random() - 0.5) * 0.00006);
+        const pLon = useGeo ? Number(d.longitude_deg) : (lon + (Math.random() - 0.5) * 0.00006);
+        detectionsDs.entities.add({
+          position: Cesium.Cartesian3.fromDegrees(pLon, pLat, 0),
+          point: { pixelSize: 6, color: Cesium.Color.LIME.withAlpha(0.85) },
+          properties: d
+        });
+      }
+    }
+
+    function offsetLatLon(lat, lon, eastM, northM) {
+      const R = 6378137.0;
+      const dLat = (northM / R) * (180.0 / Math.PI);
+      const dLon = (eastM / (R * Math.cos(lat * Math.PI / 180.0))) * (180.0 / Math.PI);
+      return [lat + dLat, lon + dLon];
+    }
+
+    function updateRotorPositions(lat, lon, yawDeg) {
+      // Arms at 45,135,225,315 degrees in body frame.
+      const arm = 1.5;
+      const rel = [
+        [ arm,  arm],
+        [-arm,  arm],
+        [-arm, -arm],
+        [ arm, -arm]
+      ];
+      const yaw = yawDeg * Math.PI / 180.0;
+      for (let i = 0; i < 4; i++) {
+        const e0 = rel[i][0];
+        const n0 = rel[i][1];
+        const e = e0 * Math.cos(yaw) - n0 * Math.sin(yaw);
+        const n = e0 * Math.sin(yaw) + n0 * Math.cos(yaw);
+        const p = offsetLatLon(lat, lon, e, n);
+        rotorEntities[i].position = Cesium.Cartesian3.fromDegrees(p[1], p[0], 0.5);
+      }
+    }
+
+    function buildFrustum(lat, lon, alt, yawDeg) {
+      // Simple camera frustum proxy on ground plane.
+      // forward distance and footprint width can be tuned.
+      const forwardM = Math.max(25, alt * 2.0);
+      const halfW = Math.max(12, alt * 0.9);
+      const yaw = yawDeg * Math.PI / 180.0;
+      const fE = forwardM * Math.sin(yaw);
+      const fN = forwardM * Math.cos(yaw);
+      const rE = Math.cos(yaw) * halfW;
+      const rN = -Math.sin(yaw) * halfW;
+
+      const c = offsetLatLon(lat, lon, fE, fN);
+      const p1 = offsetLatLon(c[0], c[1], rE, rN);
+      const p2 = offsetLatLon(c[0], c[1], -rE, -rN);
+      const rear = offsetLatLon(lat, lon, 0, 0);
+
+      const dronePos = Cesium.Cartesian3.fromDegrees(lon, lat, alt);
+      const centerGround = Cesium.Cartesian3.fromDegrees(c[1], c[0], 0);
+      frustumLinePositions.length = 0;
+      frustumLinePositions.push(dronePos, centerGround);
+
+      const poly = [
+        Cesium.Cartesian3.fromDegrees(rear[1], rear[0], 0),
+        Cesium.Cartesian3.fromDegrees(p1[1], p1[0], 0),
+        Cesium.Cartesian3.fromDegrees(p2[1], p2[0], 0),
+      ];
+      footprintHier.positions = poly;
+    }
+
+    const sock = io("/monitor", { transports: ["polling", "websocket"] });
+    const sockRoot = io("/", { transports: ["polling", "websocket"] });
+    sock.on("connect", () => { connEl.textContent = "connected"; });
+    sock.on("disconnect", () => { connEl.textContent = "disconnected"; });
+    sock.on("monitor_error", (msg) => { connEl.textContent = "error"; console.error(msg); });
+    sockRoot.on("connect", () => { if (connEl.textContent !== "connected") connEl.textContent = "connected"; });
+    sockRoot.on("disconnect", () => { if (connEl.textContent !== "connected") connEl.textContent = "disconnected"; });
+
+    function handleTelemetry(payload) {
+      const t = payload.telemetry || {};
+      const lat = Number(t.lat || 0);
+      const lon = Number(t.lon || 0);
+      const alt = Number(t.alt_m || 0);
+      const yaw = Number(t.yaw_deg || 0);
+      const vel = Number(t.vel_ms || 0);
+      const dets = Array.isArray(payload.detections) ? payload.detections : [];
+
+      const dronePos = Cesium.Cartesian3.fromDegrees(lon, lat, alt);
+      droneEntity.position = dronePos;
+      dronePointEntity.position = dronePos;
+      const hpr = Cesium.HeadingPitchRoll.fromDegrees(yaw, 0, 0);
+      droneEntity.orientation = Cesium.Transforms.headingPitchRollQuaternion(dronePos, hpr);
+      updateRotorPositions(lat, lon, yaw);
+      if (followDrone) {
+        viewer.camera.lookAt(
+          dronePos,
+          new Cesium.HeadingPitchRange(Cesium.Math.toRadians(yaw), Cesium.Math.toRadians(-25), 120.0)
+        );
+      }
+      latlonEl.textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+      altEl.textContent = `${alt.toFixed(1)} m`;
+      yawEl.textContent = `${yaw.toFixed(1)}°`;
+      velEl.textContent = `${vel.toFixed(2)} m/s`;
+      detCountEl.textContent = String(dets.length);
+
+      trailPositions.push(dronePos);
+      if (trailPositions.length > 1000) trailPositions.splice(0, trailPositions.length - 1000);
+
+      if (payload.frame_jpeg_data_url) frameImg.src = payload.frame_jpeg_data_url;
+      addDetectionPoints(lat, lon, dets);
+      buildFrustum(lat, lon, alt, yaw);
+
+      detListEl.innerHTML = "";
+      dets.slice(0, 30).forEach((d, i) => {
+        const div = document.createElement("div");
+        div.className = "row";
+        div.textContent = `${i + 1}. ${d.class_name} (${(d.score || 0).toFixed(2)})`;
+        detListEl.appendChild(div);
+      });
+    }
+    sock.on("telemetry_update", handleTelemetry);
+    sockRoot.on("telemetry_update", handleTelemetry);
+  </script>
+</body>
+</html>
+
